@@ -9,7 +9,7 @@
 
     "modules-left": [
         "hyprland/workspaces",
-        "hyprland/window"
+        "custom/aurora"
     ],
     "modules-center": [
         "clock"
@@ -57,14 +57,16 @@
         "on-scroll-down": "hyprctl dispatch workspace e-1 1>/dev/null"
     },
 
-    "hyprland/window": {
-        "max-length": 42,
-        "separate-outputs": true,
-        "format": "{}"
+    "custom/aurora": {
+        "exec": "~/.config/waybar/scripts/aurora-dots.py",
+        "return-type": "json",
+        "on-click": "~/.config/waybar/scripts/aurora-dots.py --next",
+        "on-click-right": "~/.config/waybar/scripts/aurora-dots.py --toggle",
+        "tooltip": true
     },
 
     "clock": {
-        "format": "<b>{:%H:%M}</b>  <span color='#52525b'>·</span>  <span color='#a1a1aa'>{:%a %d %b}</span>",
+        "format": "{:<b>%H:%M</b>  <span color='#52525b'>·</span>  <span color='#a1a1aa'>%a %d %b</span>}",
         "tooltip-format": "<big><b>{:%B %Y}</b></big>\n<tt><small>{calendar}</small></tt>",
         "today-format": "<span color='#34d399'><b>{}</b></span>"
     },
