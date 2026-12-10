@@ -1,0 +1,15 @@
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local secrets / overrides
+mailsecrets.py
+*.env
+.env*
+
+# Editor / OS temp files
+*.swp
+*.swo
+*.bak
+*~
+.DS_Store

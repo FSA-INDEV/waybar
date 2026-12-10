@@ -1,0 +1,387 @@
+/* ─────────────────────────────────────────────────────────────── *
+ *  Waybar — Aurora Zinc Frosted Glass                             *
+ *  Cohesive with Hyprland 0.57.2 Aurora borders, Groupbar & Rofi  *
+ *  Base: Zinc-950 Glass · Accents: Emerald · Cyan · Indigo        *
+ * ─────────────────────────────────────────────────────────────── */
+
+@import url("colors.css");
+
+* {
+    font-family: "Inter", "JetBrainsMono Nerd Font", sans-serif;
+    font-size: 12px;
+    font-weight: 500;
+    min-height: 0;
+    border: none;
+    border-radius: 0;
+    margin: 0;
+    padding: 0;
+}
+
+/* ── Bar Container ──────────────────────────────────────────────── */
+window#waybar {
+    background: transparent;
+    color: @text-main;
+}
+
+/* ── Floating Frosted Glass Islands ─────────────────────────────── */
+.modules-left,
+.modules-center,
+#controls,
+#telemetry,
+#session,
+#custom-spotify {
+    background: rgba(9, 9, 11, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 0 5px;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.32);
+}
+
+.modules-right {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+#controls,
+#telemetry,
+#session {
+    margin-left: 6px;
+}
+
+/* ── Tooltips (Matches Mako & Rofi Zinc-Indigo Glass) ───────────── */
+tooltip {
+    background: rgba(9, 9, 11, 0.94);
+    border: 1px solid rgba(129, 140, 248, 0.35);
+    border-radius: 10px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+tooltip label {
+    color: @text-main;
+    font-family: "Inter", "JetBrainsMono Nerd Font", sans-serif;
+    font-size: 11.5px;
+    padding: 6px 8px;
+}
+
+/* ── Common Module Baseline ─────────────────────────────────────── */
+#workspaces,
+#window,
+#clock,
+#battery,
+#cpu,
+#memory,
+#temperature,
+#backlight,
+#wireplumber,
+#tray,
+#custom-displays,
+#custom-power {
+    color: @text-main;
+    padding: 0 7px;
+    margin: 3px 1px;
+    border-radius: 7px;
+    transition: all 0.2s ease;
+}
+
+/* Tabular mono digits for numeric readouts */
+#clock,
+#custom-displays,
+#wireplumber,
+#backlight,
+#battery,
+#cpu,
+#memory,
+#temperature {
+    font-family: "JetBrainsMono Nerd Font", "Inter", monospace;
+    font-size: 11.5px;
+}
+
+/* ── Workspaces ─────────────────────────────────────────────────── */
+#workspaces {
+    background: transparent;
+    padding: 0 2px;
+    margin: 3px 0;
+}
+
+#workspaces button {
+    font-family: "JetBrainsMono Nerd Font", monospace;
+    color: @text-dim;
+    background: transparent;
+    padding: 0 8px;
+    margin: 0 1px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    min-width: 22px;
+    transition: all 0.2s ease;
+}
+
+#workspaces button:hover {
+    color: @text-main;
+    background: rgba(255, 255, 255, 0.07);
+}
+
+/* Visible on secondary monitor (dual-display awareness) */
+#workspaces button.visible:not(.active) {
+    color: @accent-indigo;
+    background: rgba(129, 140, 248, 0.12);
+    border: 1px solid rgba(129, 140, 248, 0.24);
+}
+
+/* Focused active workspace (Aurora Emerald → Indigo pill) */
+#workspaces button.active {
+    color: @accent-emerald;
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.20), rgba(129, 140, 248, 0.20));
+    border: 1px solid rgba(52, 211, 153, 0.40);
+    font-weight: 700;
+}
+
+#workspaces button.urgent {
+    color: @state-crit;
+    background: rgba(248, 113, 113, 0.18);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+}
+
+/* ── Active Window Title ────────────────────────────────────────── */
+#window {
+    font-family: "Inter", sans-serif;
+    color: @text-muted;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 0 10px 0 11px;
+    margin: 5px 0 5px 4px;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 0;
+}
+
+window#waybar.empty #window {
+    border-left: none;
+    padding: 0;
+    margin: 0;
+}
+
+/* ── Center Clock ───────────────────────────────────────────────── */
+#clock {
+    color: @text-main;
+    font-size: 12px;
+    padding: 0 12px;
+}
+
+#clock:hover {
+    background: rgba(255, 255, 255, 0.06);
+}
+
+/* ── Displays (Custom SVG & States) ─────────────────────────────── */
+#custom-displays {
+    background-image: url("/home/coorti/.config/waybar/icons/display-single.svg");
+    background-repeat: no-repeat;
+    background-position: 7px center;
+    background-size: 14px 14px;
+    padding: 0 8px 0 26px;
+    color: @text-muted;
+}
+
+#custom-displays.extended {
+    background-image: url("/home/coorti/.config/waybar/icons/display-dual.svg");
+    color: @accent-emerald;
+}
+
+#custom-displays.mirror {
+    background-image: url("/home/coorti/.config/waybar/icons/display-mirror.svg");
+    color: @accent-indigo;
+}
+
+#custom-displays.partial {
+    background-image: url("/home/coorti/.config/waybar/icons/display-partial.svg");
+    color: @accent-amber;
+}
+
+/* ── Audio / WirePlumber ────────────────────────────────────────── */
+#wireplumber {
+    background-image: url("/home/coorti/.config/waybar/icons/volume-high.svg");
+    background-repeat: no-repeat;
+    background-position: 7px center;
+    background-size: 13px 13px;
+    padding: 0 8px 0 25px;
+    color: @text-main;
+}
+
+#wireplumber.muted {
+    background-image: url("/home/coorti/.config/waybar/icons/volume-muted.svg");
+    color: @text-dim;
+}
+
+/* ── Backlight ──────────────────────────────────────────────────── */
+#backlight {
+    background-image: url("/home/coorti/.config/waybar/icons/brightness.svg");
+    background-repeat: no-repeat;
+    background-position: 7px center;
+    background-size: 13px 13px;
+    padding: 0 8px 0 25px;
+    color: @text-main;
+}
+
+/* ── Battery ────────────────────────────────────────────────────── */
+#battery {
+    background-image: url("/home/coorti/.config/waybar/icons/battery.svg");
+    background-repeat: no-repeat;
+    background-position: 7px center;
+    background-size: 14px 14px;
+    padding: 0 8px 0 26px;
+    color: @text-main;
+}
+
+#battery.charging,
+#battery.plugged {
+    background-image: url("/home/coorti/.config/waybar/icons/battery-charging.svg");
+    color: @accent-emerald;
+}
+
+#battery.warning:not(.charging) {
+    background-image: url("/home/coorti/.config/waybar/icons/battery-warning.svg");
+    color: @state-warn;
+}
+
+#battery.critical:not(.charging) {
+    background-image: url("/home/coorti/.config/waybar/icons/battery-critical.svg");
+    color: @state-crit;
+    animation: blink 0.9s linear infinite;
+}
+
+@keyframes blink {
+    to { color: #52525b; }
+}
+
+/* ── System Telemetry Pill (Calm Zinc Hierarchy) ────────────────── */
+#cpu {
+    background-image: url("/home/coorti/.config/waybar/icons/cpu.svg");
+    background-repeat: no-repeat;
+    background-position: 7px center;
+    background-size: 13px 13px;
+    padding: 0 7px 0 25px;
+    color: @text-muted;
+}
+
+#memory {
+    background-image: url("/home/coorti/.config/waybar/icons/memory.svg");
+    background-repeat: no-repeat;
+    background-position: 7px center;
+    background-size: 13px 13px;
+    padding: 0 7px 0 25px;
+    color: @text-muted;
+}
+
+#temperature {
+    background-image: url("/home/coorti/.config/waybar/icons/temperature.svg");
+    background-repeat: no-repeat;
+    background-position: 6px center;
+    background-size: 13px 13px;
+    padding: 0 7px 0 23px;
+    color: @text-muted;
+}
+
+#temperature.critical {
+    background-image: url("/home/coorti/.config/waybar/icons/temperature-critical.svg");
+    color: @state-crit;
+}
+
+/* ── Spotify Floating Pill ──────────────────────────────────────── */
+#custom-spotify {
+    background-image: url("/home/coorti/.config/waybar/icons/spotify.svg");
+    background-repeat: no-repeat;
+    background-position: 10px center;
+    background-size: 14px 14px;
+    padding: 0 11px 0 30px;
+    color: @accent-emerald;
+    border-color: rgba(52, 211, 153, 0.24);
+    font-family: "Inter", sans-serif;
+    font-size: 11.5px;
+}
+
+#custom-spotify:hover {
+    background-color: rgba(52, 211, 153, 0.12);
+    border-color: rgba(52, 211, 153, 0.40);
+}
+
+/* ── Session Pill (Tray + Power) ────────────────────────────────── */
+#tray {
+    padding: 0 7px;
+    margin: 3px 2px;
+}
+
+/* Uniform muted monochrome look for all tray icons (GTK3 symbolic + dim fallback) */
+#tray widget > image {
+    -gtk-icon-style: symbolic;
+    -gtk-icon-effect: dim;
+    opacity: 0.82;
+    transition: all 0.2s ease;
+}
+
+#tray widget:hover > image {
+    -gtk-icon-effect: none;
+    opacity: 1.0;
+}
+
+#tray > .passive {
+    -gtk-icon-effect: dim;
+    opacity: 0.55;
+}
+
+#tray > .needs-attention {
+    -gtk-icon-effect: highlight;
+    background: rgba(248, 113, 113, 0.18);
+    border-radius: 6px;
+}
+
+/* Sleek Zinc-950 glass right-click tray menu */
+#tray menu {
+    background: rgba(9, 9, 11, 0.95);
+    border: 1px solid rgba(129, 140, 248, 0.30);
+    border-radius: 10px;
+    padding: 4px;
+    color: @text-main;
+}
+
+#tray menu menuitem {
+    border-radius: 6px;
+    padding: 5px 10px;
+    color: @text-main;
+}
+
+#tray menu menuitem:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: @accent-emerald;
+}
+
+#custom-power {
+    background-image: url("/home/coorti/.config/waybar/icons/power.svg");
+    background-repeat: no-repeat;
+    background-position: center center;
+    background-size: 14px 14px;
+    padding: 0 10px;
+    margin: 3px 1px 3px 3px;
+    color: transparent;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 0 7px 7px 0;
+}
+
+#custom-power:hover {
+    background-image: url("/home/coorti/.config/waybar/icons/power-hover.svg");
+    background-color: rgba(248, 113, 113, 0.16);
+    border-left-color: transparent;
+    border-radius: 7px;
+}
+
+/* ── Subtle Unified Hover Effects ───────────────────────────────── */
+#custom-displays:hover,
+#wireplumber:hover,
+#backlight:hover,
+#battery:hover,
+#cpu:hover,
+#memory:hover,
+#temperature:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+    color: @text-main;
+}
