@@ -35,6 +35,7 @@
         "orientation": "horizontal",
         "modules": [
             "cpu",
+            "disk",
             "memory",
             "temperature"
         ]
@@ -119,6 +120,19 @@
         "format": "{usage}%",
         "max-length": 10,
         "on-click": "alacritty -e btop"
+    },
+
+    "disk": {
+        "interval": 30,
+        "paths": ["/"],
+        "unit": "GiB",
+        "format": "{specific_used:0.0f}G",
+        "tooltip-format": "<b>Storage ({path})</b>\n{used} used / {total} total ({percentage_used}%)\n<span color='#34d399'>{free} free</span>",
+        "states": {
+            "warning": 80,
+            "critical": 90
+        },
+        "on-click": "nemo"
     },
 
     "memory": {

@@ -70,6 +70,7 @@ tooltip label {
 #clock,
 #battery,
 #cpu,
+#disk,
 #memory,
 #temperature,
 #backlight,
@@ -91,6 +92,7 @@ tooltip label {
 #backlight,
 #battery,
 #cpu,
+#disk,
 #memory,
 #temperature {
     font-family: "JetBrainsMono Nerd Font", "Inter", monospace;
@@ -269,6 +271,25 @@ tooltip label {
     color: @text-muted;
 }
 
+#disk {
+    background-image: url("/home/coorti/.config/waybar/icons/disk.svg");
+    background-repeat: no-repeat;
+    background-position: 7px center;
+    background-size: 13px 13px;
+    padding: 0 7px 0 25px;
+    color: @text-muted;
+}
+
+#disk.warning {
+    background-image: url("/home/coorti/.config/waybar/icons/disk-warning.svg");
+    color: @state-warn;
+}
+
+#disk.critical {
+    background-image: url("/home/coorti/.config/waybar/icons/disk-critical.svg");
+    color: @state-crit;
+}
+
 #memory {
     background-image: url("/home/coorti/.config/waybar/icons/memory.svg");
     background-repeat: no-repeat;
@@ -385,6 +406,7 @@ tooltip label {
 #backlight:hover,
 #battery:hover,
 #cpu:hover,
+#disk:hover,
 #memory:hover,
 #temperature:hover {
     background-color: rgba(255, 255, 255, 0.07);
