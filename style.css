@@ -159,6 +159,10 @@ tooltip label {
     background: rgba(255, 255, 255, 0.06);
 }
 
+#custom-aurora.audio {
+    background: rgba(52, 211, 153, 0.06);
+}
+
 #custom-aurora.paused {
     opacity: 0.6;
 }
