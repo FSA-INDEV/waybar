@@ -25,6 +25,7 @@ import math
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -60,6 +61,19 @@ PITCH_MAX_HZ = 1200.0
 PITCH_CONF_THRESHOLD = 3.2
 PITCH_HOLD_SEC = 0.65
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+# Hover-gated 4-register polyphonic instrument/frequency breakdown
+# (key, label, range_tag, min_hz, max_hz, accent_color, conf_threshold)
+REGISTERS = (
+    ("bass",   "Bass  ", " 55–220 Hz",  55.0,   220.0,  "#818cf8", 2.8),
+    ("mid_lo", "Mid-Lo", "220–520 Hz",  220.0,  520.0,  "#22d3ee", 2.8),
+    ("lead",   "Lead  ", "520–1.2kHz",  520.0,  1200.0, "#34d399", 2.8),
+    ("high",   "High  ", "1.2–4.2kHz",  1200.0, 4200.0, "#c4b5fd", 2.6),
+)
+HOVER_POLL_INTERVAL = 0.20  # Direct Hyprland Unix socket cursorpos (~0.037ms, 0 forks)
+HOVER_HOLD_SEC = 0.70       # Grace window so tooltip stays smooth while cursor hovers
+HOVER_ZONE_W = 280          # Top-left Waybar visualizer zone width (px)
+HOVER_ZONE_H = 54           # Top Waybar height + margin (px)
 
 # 3rd-Dimension Aurora Energy / Depth Ramp (recessed Zinc → Indigo → Cyan → Emerald → luminous Peak)
 ENERGY_RAMP = (
@@ -160,6 +174,79 @@ def signal_running_daemons() -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+class HyprHoverDetector:
+    """
+    Ultra-fast (~0.037ms) direct Hyprland IPC Unix socket hover detector.
+    Gates per-register multi-band pitch analysis so it ONLY runs while the cursor
+    is hovering over the top-left Waybar visualizer zone on any active monitor.
+    """
+
+    def __init__(self) -> None:
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{UID}")
+        self._sock_path = f"{xdg}/hypr/{sig}/.socket.sock" if sig else ""
+        self._monitors: list[tuple[int, int]] = [(0, 0)]
+        self._last_mon_ts: float = 0.0
+        self._last_pos_ts: float = 0.0
+        self._last_hover_ts: float = 0.0
+        self.hovering: bool = False
+
+    def _ipc_query(self, cmd: bytes, recv_size: int = 256) -> str:
+        if not self._sock_path:
+            return ""
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.05)
+                s.connect(self._sock_path)
+                s.sendall(cmd)
+                chunks = []
+                while True:
+                    data = s.recv(recv_size)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    if len(data) < recv_size:
+                        break
+                return b"".join(chunks).decode("utf-8", errors="ignore")
+        except Exception:
+            return ""
+
+    def _refresh_monitors(self, now: float) -> None:
+        self._last_mon_ts = now
+        raw = self._ipc_query(b"j/monitors", recv_size=4096)
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list) and data:
+                self._monitors = [(int(m.get("x", 0)), int(m.get("y", 0))) for m in data if not m.get("disabled")]
+        except Exception:
+            pass
+
+    def is_hovering(self, now: float) -> bool:
+        if not self._sock_path:
+            return False
+        if (now - self._last_mon_ts) >= 5.0:
+            self._refresh_monitors(now)
+        if (now - self._last_pos_ts) >= HOVER_POLL_INTERVAL:
+            self._last_pos_ts = now
+            raw = self._ipc_query(b"cursorpos", recv_size=64).strip()
+            if "," in raw:
+                try:
+                    cx_s, cy_s = raw.split(",", 1)
+                    cx, cy = int(cx_s.strip()), int(cy_s.strip())
+                    in_zone = any(
+                        mx <= cx <= mx + HOVER_ZONE_W and my <= cy <= my + HOVER_ZONE_H
+                        for mx, my in self._monitors
+                    )
+                    if in_zone:
+                        self._last_hover_ts = now
+                except ValueError:
+                    pass
+        self.hovering = (now - self._last_hover_ts) <= HOVER_HOLD_SEC
+        return self.hovering
+
+
 class SinkVolumeTracker:
     """
     Reads the active PipeWire sink's exact linear `softVolumes` and `mute` state.
@@ -254,6 +341,7 @@ class AudioLeader:
             "flux": 0.0,
             "note": "",
             "hz": 0.0,
+            "registers": [],
         }
         self._data_lock = threading.Lock()
 
@@ -308,7 +396,16 @@ class AudioLeader:
             self._lock_fd = None
 
     def read_frame(self) -> dict:
-        empty = {"ts": 0.0, "active": False, "bars": [0] * BANDS, "energies": [0.0] * BANDS, "flux": 0.0, "note": "", "hz": 0.0}
+        empty = {
+            "ts": 0.0,
+            "active": False,
+            "bars": [0] * BANDS,
+            "energies": [0.0] * BANDS,
+            "flux": 0.0,
+            "note": "",
+            "hz": 0.0,
+            "registers": [],
+        }
         if self.is_leader:
             with self._data_lock:
                 frame = dict(self._latest)
@@ -331,6 +428,7 @@ class AudioLeader:
         flux: float = 0.0,
         note: str = "",
         hz: float = 0.0,
+        registers: list[dict] | None = None,
     ) -> None:
         e_list = [round(float(v), 3) for v in (energies if energies is not None else [b / 4.0 for b in bars])]
         frame = {
@@ -341,6 +439,7 @@ class AudioLeader:
             "flux": round(float(flux), 3),
             "note": note,
             "hz": round(float(hz), 1),
+            "registers": registers or [],
         }
         with self._data_lock:
             self._latest = frame
@@ -383,6 +482,34 @@ class AudioLeader:
         last_sound_ts = 0.0
         vol_tracker = SinkVolumeTracker()
         smooth_gain = 1.0
+
+        # Precompute per-register Log-HPS indices (only executed while hovering over visualizer)
+        reg_specs = []
+        for r_key, r_label, r_tag, r_lo_hz, r_hi_hz, r_color, r_conf in REGISTERS:
+            r_lo = max(1, int(r_lo_hz * FFT_SIZE / SAMPLE_RATE))
+            r_hi = min(len(freqs) // 3, int(r_hi_hz * FFT_SIZE / SAMPLE_RATE))
+            r_idx = np.arange(r_lo, max(r_lo + 1, r_hi))
+            reg_specs.append({
+                "key": r_key,
+                "label": r_label,
+                "tag": r_tag,
+                "color": r_color,
+                "conf": r_conf,
+                "lo": r_lo,
+                "hi": r_hi,
+                "idx": r_idx,
+                "idx2": r_idx * 2,
+                "idx3": r_idx * 3,
+                "ring": deque(maxlen=5),
+                "note": "",
+                "hz": 0.0,
+                "energy": 0.0,
+                "last_ts": 0.0,
+            })
+
+        hover_detector = HyprHoverDetector()
+        hover_frame_tick = 0
+        cached_registers: list[dict] = []
 
         # Anti-flicker pitch history & hysteresis: stores (midi, hz) pairs
         pitch_ring: deque[tuple[int, float]] = deque(maxlen=5)
@@ -535,18 +662,85 @@ class AudioLeader:
                         if rms > SILENCE_RMS and max(bars) == 0:
                             bars[BANDS // 2 - 1] = 1
                             bars[BANDS // 2] = 1
-                        self._publish(True, bars, smoothed.tolist(), flux, stable_note, stable_hz)
+
+                        # ── Hover-Gated Per-Register Pitch & Spectral Inspector ──
+                        if hover_detector.is_hovering(now):
+                            hover_frame_tick += 1
+                            if hover_frame_tick >= 2 or not cached_registers:
+                                hover_frame_tick = 0
+                                reg_out = []
+                                for rs in reg_specs:
+                                    seg = spec[rs["lo"]:rs["hi"]]
+                                    r_rms = float(np.sqrt(np.mean(seg * seg))) if len(seg) else 0.0
+                                    r_lvl = float(np.clip(math.log1p(r_rms * 1.45) / max(agc_peak, 0.12), 0.0, 1.0))
+                                    rs["energy"] = rs["energy"] * 0.45 + r_lvl * 0.55
+
+                                    r_hps = (
+                                        log_spec[rs["idx"]]
+                                        + 0.65 * log_spec[rs["idx2"]]
+                                        + 0.35 * log_spec[rs["idx3"]]
+                                    )
+                                    r_best = int(np.argmax(r_hps))
+                                    r_conf = float(r_hps[r_best]) - float(np.median(r_hps))
+                                    if r_conf >= rs["conf"] and rs["energy"] > 0.10:
+                                        r_delta = 0.0
+                                        if 0 < r_best < len(r_hps) - 1:
+                                            ry0, ry1, ry2 = float(r_hps[r_best - 1]), float(r_hps[r_best]), float(r_hps[r_best + 1])
+                                            r_den = ry0 - 2.0 * ry1 + ry2
+                                            if abs(r_den) > 1e-9:
+                                                r_delta = max(-0.5, min(0.5, 0.5 * (ry0 - ry2) / r_den))
+                                        r_f0 = (rs["lo"] + r_best + r_delta) * SAMPLE_RATE / FFT_SIZE
+                                        if r_f0 > 20.0:
+                                            r_midi = int(round(69 + 12.0 * math.log2(r_f0 / 440.0)))
+                                            rs["ring"].append((r_midi, r_f0))
+                                            t_midi, t_cnt = Counter(m for m, _ in rs["ring"]).most_common(1)[0]
+                                            if t_cnt >= 2 or not rs["note"]:
+                                                rs["note"] = f"{NOTE_NAMES[t_midi % 12]}{(t_midi // 12) - 1}"
+                                                m_hz = [h for m, h in rs["ring"] if m == t_midi]
+                                                rs["hz"] = sum(m_hz) / len(m_hz)
+                                            rs["last_ts"] = now
+                                    elif (now - rs["last_ts"]) > PITCH_HOLD_SEC:
+                                        rs["note"] = ""
+                                        rs["hz"] = 0.0
+                                        rs["ring"].clear()
+
+                                    reg_out.append({
+                                        "label": rs["label"],
+                                        "tag": rs["tag"],
+                                        "color": rs["color"],
+                                        "energy": round(rs["energy"], 3),
+                                        "note": rs["note"],
+                                        "hz": round(rs["hz"], 1),
+                                    })
+                                cached_registers = reg_out
+                        else:
+                            if cached_registers:
+                                cached_registers = []
+                                hover_frame_tick = 0
+                                for rs in reg_specs:
+                                    rs["ring"].clear()
+                                    rs["note"] = ""
+                                    rs["hz"] = 0.0
+                                    rs["energy"] = 0.0
+
+                        self._publish(True, bars, smoothed.tolist(), flux, stable_note, stable_hz, cached_registers)
                     else:
                         prev_norm.fill(0.0)
                         pitch_ring.clear()
                         stable_note = ""
                         stable_hz = 0.0
+                        cached_registers = []
+                        for rs in reg_specs:
+                            rs["ring"].clear()
+                            rs["note"] = ""
+                            rs["hz"] = 0.0
+                            rs["energy"] = 0.0
                         if np.any(smoothed > 0.01):
                             smoothed *= 0.45
                             bars = [min(4, int(round(v * 4.0))) for v in smoothed]
-                            self._publish(False, bars, smoothed.tolist(), 0.0, "", 0.0)
+                            self._publish(False, bars, smoothed.tolist(), 0.0, "", 0.0, [])
                         else:
-                            self._publish(False, [0] * BANDS, [0.0] * BANDS, 0.0, "", 0.0)
+                            self._publish(False, [0] * BANDS, [0.0] * BANDS, 0.0, "", 0.0, [])
             except Exception:
                 self._publish(False, [0] * BANDS, [0.0] * BANDS, 0.0)
             finally:
@@ -744,7 +938,44 @@ def format_pitch_badge(note: str, hz: float) -> str:
     return f" <span color='{color}' size='small' weight='600'>{padded}</span>"
 
 
-def emit(text: str, mode_label: str, audio_active: bool, paused: bool, note: str = "", hz: float = 0.0) -> None:
+def format_register_tooltip(registers: list[dict]) -> str:
+    """Format aligned Pango monospace rows for each musical register while hovering."""
+    if not registers:
+        return ""
+    lines = ["", "<tt>"]
+    for r in registers:
+        label = r.get("label", "      ")
+        tag = r.get("tag", "")
+        color = r.get("color", "#a1a1aa")
+        energy = float(r.get("energy", 0.0))
+        note = r.get("note") or ""
+        hz = float(r.get("hz", 0.0))
+
+        filled = min(5, max(0, int(round(energy * 5.0))))
+        meter = f"<span color='{energy_color(energy)}'>{'▪' * filled}</span><span color='#27272a'>{'▪' * (5 - filled)}</span>"
+
+        if note:
+            hz_str = f"{hz:6.0f} Hz" if hz >= 1000 else f"{hz:6.1f} Hz"
+            pitch_col = f"<span color='{color}' weight='600'>{note:<3}</span> <span color='#a1a1aa'>{hz_str}</span>"
+        else:
+            pitch_col = "<span color='#52525b'>—           </span>"
+
+        lines.append(
+            f"<span color='{color}'>{label}</span> <span color='#71717a'>{tag}</span>  {meter}  {pitch_col}"
+        )
+    lines.append("</tt>")
+    return "\n".join(lines)
+
+
+def emit(
+    text: str,
+    mode_label: str,
+    audio_active: bool,
+    paused: bool,
+    note: str = "",
+    hz: float = 0.0,
+    registers: list[dict] | None = None,
+) -> None:
     if paused:
         status = "Paused"
         css_class = "paused"
@@ -756,9 +987,11 @@ def emit(text: str, mode_label: str, audio_active: bool, paused: bool, note: str
         status = f"Idle · {mode_label}"
         css_class = "active"
 
+    reg_block = format_register_tooltip(registers or []) if audio_active else ""
     tooltip = (
-        f"<b>Aurora Visualizer</b> · {status}\n"
-        "<span color='#a1a1aa' size='small'>Left-click: Switch style · Right-click: Pause</span>"
+        f"<b>Aurora Visualizer</b> · {status}"
+        f"{reg_block}\n"
+        "<span color='#71717a' size='small'>Left-click: Switch style · Right-click: Pause</span>"
     )
     sys.stdout.write(json.dumps({"text": text, "tooltip": tooltip, "class": css_class}) + "\n")
     sys.stdout.flush()
@@ -823,8 +1056,9 @@ def run_daemon() -> None:
                 flux = float(audio_frame.get("flux", 0.0) or 0.0)
                 note = str(audio_frame.get("note") or "")
                 hz = float(audio_frame.get("hz", 0.0) or 0.0)
+                registers = audio_frame.get("registers") or []
                 viz = frame_audio_bars(bars, energies, flux, eq_style) + format_pitch_badge(note, hz)
-                emit(viz, mode_label, True, False, note=note, hz=hz)
+                emit(viz, mode_label, True, False, note=note, hz=hz, registers=registers)
                 t += 1
                 time.sleep(AUDIO_FPS_INTERVAL)
             else:
