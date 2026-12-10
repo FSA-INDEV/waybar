@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-Aurora Dots + Live PipeWire Braille Visualizer for Waybar
-─────────────────────────────────────────────────────────
+Aurora Dots + Native Passive PipeWire Braille Visualizer for Waybar
+───────────────────────────────────────────────────────────────────
 Miniature 10x4 LED dot-matrix in 5 Unicode Braille cells colored with
 your Hyprland Aurora palette (Emerald → Teal → Cyan → Indigo → Violet).
 
-Features:
-  • Automatically reacts to live system audio (@DEFAULT_MONITOR@ via PipeWire/parec)
-    rendering a 10-band logarithmic FFT spectrum equalizer (~15 FPS, <0.5% CPU)
-  • Smoothly melts back into your chill Aurora Braille dot-grid animation when silent
-  • Dual-monitor Leader/Follower lock: only ONE parec + FFT runs across all screens;
-    other Waybar bars read the synchronized 10-band frame from /tmp (tmpfs)
-  • Kernel PR_SET_PDEATHSIG guarantees zero orphaned parec processes on Waybar reload
-  • Left-click (--next): cycle modes (Wave / Grid / Pulse / Orbit / Symmetric Mirror EQ)
-  • Right-click (--toggle): pause / resume (stops audio capture completely while paused)
+PipeWire & Resource Best Practices:
+  • Uses native pw-cat with `node.passive=true` & `stream.capture.sink=true` at
+    native 48 kHz: NEVER forces clock/resampler changes, NEVER prevents sinks
+    from suspending, and NEVER interferes with WirePlumber HDMI/Headphones routing!
+  • When silent (sink suspended), select() idles passively with ~0.0% audio CPU
+    and Waybar smoothly returns to the chill Aurora Braille dot-grid animation.
+  • Dual-monitor Leader/Follower lock: only ONE pw-cat + FFT runs across all bars.
+  • Kernel PR_SET_PDEATHSIG on both aurora-dots.py and pw-cat guarantees zero
+    orphaned processes across Waybar reloads or toggles.
+  • Left-click (--next): cycle modes  |  Right-click (--toggle): pause / resume
 """
 
 import argparse
@@ -22,6 +23,7 @@ import fcntl
 import json
 import math
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -34,24 +36,32 @@ STATE_FILE = Path(f"/tmp/waybar-aurora-dots-{UID}.json")
 LOCK_FILE = Path(f"/tmp/waybar-aurora-audio-{UID}.lock")
 BARS_FILE = Path(f"/tmp/waybar-aurora-bars-{UID}.json")
 
-IDLE_FPS_INTERVAL = 0.18   # ~5.5 FPS when silent
-AUDIO_FPS_INTERVAL = 0.065 # ~15.4 FPS when audio is playing
+IDLE_FPS_INTERVAL = 0.18    # ~5.5 FPS when silent
+AUDIO_FPS_INTERVAL = 0.065  # ~15.4 FPS when audio is playing
 
-# Audio capture parameters (16 kHz mono s16le -> 1024 samples = 64ms per FFT)
-SAMPLE_RATE = 16000
-CHUNK_SAMPLES = 1024
+# Native PipeWire 48 kHz mono s16le -> 3072 samples = 64ms per FFT (~15.6 FPS)
+SAMPLE_RATE = 48000
+CHUNK_SAMPLES = 3072
 CHUNK_BYTES = CHUNK_SAMPLES * 2
-SILENCE_RMS = 0.0022
-SILENCE_HOLD_SEC = 1.4
+SILENCE_RMS = 0.0020
+SILENCE_HOLD_SEC = 1.2
 
-# 5-cell Aurora palette matching Hyprland borders
-AURORA = [
-    "#34d399",  # emerald-400
-    "#2dd4bf",  # teal-400
-    "#22d3ee",  # cyan-400
-    "#818cf8",  # indigo-400
-    "#a78bfa",  # violet-400
-]
+# 3rd-Dimension Aurora Energy / Depth Ramp (recessed Zinc → Indigo → Cyan → Emerald → luminous Peak)
+ENERGY_RAMP = (
+    "#3f3f46",  # 0: recessed zinc-700 (near-silent / far depth)
+    "#52525b",  # 1: zinc-600
+    "#4f46e5",  # 2: deep indigo-600
+    "#6366f1",  # 3: indigo-500
+    "#818cf8",  # 4: indigo-400
+    "#60a5fa",  # 5: sky-indigo bridge
+    "#38bdf8",  # 6: sky-400
+    "#22d3ee",  # 7: cyan-400
+    "#2dd4bf",  # 8: teal-400
+    "#34d399",  # 9: emerald-400
+    "#6ee7b7",  # 10: bright mint emerald-300
+    "#c4b5fd",  # 11: luminous aurora violet-300 (beat crest)
+    "#f0abfc",  # 12: bright aurora fuchsia-300 (transient spark)
+)
 
 # Unicode Braille bit layout per cell (2 cols x 4 rows)
 BRAILLE_BITS = (
@@ -80,7 +90,7 @@ def _handle_sigusr1(_signum, _frame):
 
 
 def _set_pdeathsig() -> None:
-    """Ensure kernel kills child parec immediately if parent exits for any reason."""
+    """Ask Linux kernel to send SIGTERM to this process if its parent dies."""
     try:
         libc = ctypes.CDLL("libc.so.6")
         PR_SET_PDEATHSIG = 1
@@ -131,14 +141,14 @@ def signal_running_daemons() -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SHARED AUDIO CAPTURE & 10-BAND FFT LEADER
+# SHARED PASSIVE PIPEWIRE AUDIO CAPTURE & 10-BAND FFT LEADER
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 class AudioLeader:
     """
-    Single-leader PipeWire audio analyzer.
-    Only the process holding LOCK_FILE runs parec + numpy FFT;
+    Single-leader passive PipeWire audio analyzer.
+    Only the process holding LOCK_FILE runs pw-cat + numpy FFT;
     all Waybar instances read the synchronized 10-band levels from BARS_FILE.
     """
 
@@ -147,7 +157,7 @@ class AudioLeader:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._proc: subprocess.Popen | None = None
-        self._latest = {"ts": 0.0, "active": False, "bars": [0] * 10}
+        self._latest = {"ts": 0.0, "active": False, "bars": [0] * 10, "energies": [0.0] * 10, "flux": 0.0}
         self._data_lock = threading.Lock()
 
     @property
@@ -157,6 +167,7 @@ class AudioLeader:
     def try_become_leader(self) -> bool:
         if self._lock_fd is not None:
             return True
+        fd = None
         try:
             fd = open(LOCK_FILE, "w")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -166,12 +177,18 @@ class AudioLeader:
             self._thread.start()
             return True
         except BlockingIOError:
-            try:
-                fd.close()
-            except Exception:
-                pass
+            if fd is not None:
+                try:
+                    fd.close()
+                except Exception:
+                    pass
             return False
         except Exception:
+            if fd is not None:
+                try:
+                    fd.close()
+                except Exception:
+                    pass
             return False
 
     def stop(self) -> None:
@@ -196,17 +213,21 @@ class AudioLeader:
     def read_frame(self) -> dict:
         if self.is_leader:
             with self._data_lock:
-                return dict(self._latest)
+                frame = dict(self._latest)
+            if frame.get("active") and (time.monotonic() - float(frame.get("ts", 0)) > 0.6):
+                return {"ts": 0.0, "active": False, "bars": [0] * 10, "energies": [0.0] * 10, "flux": 0.0}
+            return frame
         try:
             data = json.loads(BARS_FILE.read_text(encoding="utf-8"))
-            if time.monotonic() - float(data.get("ts", 0)) < 0.45:
+            if time.monotonic() - float(data.get("ts", 0)) < 0.6:
                 return data
         except Exception:
             pass
-        return {"ts": 0.0, "active": False, "bars": [0] * 10}
+        return {"ts": 0.0, "active": False, "bars": [0] * 10, "energies": [0.0] * 10, "flux": 0.0}
 
-    def _publish(self, active: bool, bars: list[int]) -> None:
-        frame = {"ts": time.monotonic(), "active": active, "bars": bars}
+    def _publish(self, active: bool, bars: list[int], energies: list[float] | None = None, flux: float = 0.0) -> None:
+        e_list = [round(float(v), 3) for v in (energies if energies is not None else [b / 4.0 for b in bars])]
+        frame = {"ts": time.monotonic(), "active": active, "bars": bars, "energies": e_list, "flux": round(float(flux), 3)}
         with self._data_lock:
             self._latest = frame
         try:
@@ -222,8 +243,8 @@ class AudioLeader:
         window = np.hanning(CHUNK_SAMPLES).astype(np.float32)
         freqs = np.fft.rfftfreq(CHUNK_SAMPLES, 1.0 / SAMPLE_RATE)
 
-        # 10 logarithmically spaced frequency bands from 55 Hz to 7000 Hz
-        edges = np.geomspace(55.0, 7000.0, 11)
+        # 10 logarithmically spaced frequency bands from 50 Hz to 10000 Hz
+        edges = np.geomspace(50.0, 10000.0, 11)
         band_slices: list[tuple[int, int]] = []
         for i in range(10):
             lo = int(np.searchsorted(freqs, edges[i]))
@@ -233,23 +254,32 @@ class AudioLeader:
             band_slices.append((lo, min(hi, len(freqs))))
 
         # Gentle high-frequency tilt compensation so vocals & hi-hats dance evenly with bass
-        tilt = np.linspace(0.85, 2.35, 10, dtype=np.float32)
+        tilt = np.linspace(0.85, 2.4, 10, dtype=np.float32)
 
         smoothed = np.zeros(10, dtype=np.float32)
+        prev_norm = np.zeros(10, dtype=np.float32)
         agc_peak = 0.08
         last_sound_ts = 0.0
+
+        pw_cmd = [
+            "pw-cat",
+            "--record",
+            "--raw",
+            f"--rate={SAMPLE_RATE}",
+            "--channels=1",
+            "--format=s16",
+            "--latency=50ms",
+            "--media-category=Capture",
+            "--media-role=Monitor",
+            "--properties",
+            '{ stream.capture.sink=true node.passive=true node.name="aurora-visualizer" }',
+            "-",
+        ]
 
         while not self._stop_event.is_set():
             try:
                 proc = subprocess.Popen(
-                    [
-                        "parec",
-                        "--format=s16le",
-                        f"--rate={SAMPLE_RATE}",
-                        "--channels=1",
-                        "--latency-msec=40",
-                        "--device=@DEFAULT_MONITOR@",
-                    ],
+                    pw_cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     preexec_fn=_set_pdeathsig,
@@ -260,14 +290,46 @@ class AudioLeader:
                     time.sleep(1.0)
                     continue
 
+                fd = stdout.fileno()
+                os.set_blocking(fd, False)
+                buf = bytearray()
+
                 while not self._stop_event.is_set():
-                    raw = stdout.read(CHUNK_BYTES)
-                    if not raw or len(raw) < CHUNK_BYTES:
+                    ready, _, _ = select.select([fd], [], [], 0.18)
+                    now = time.monotonic()
+
+                    if not ready:
+                        # Passive PipeWire node produces no data while sink is suspended -> decay cleanly
+                        if proc.poll() is not None:
+                            break
+                        if np.any(smoothed > 0.01):
+                            smoothed *= 0.45
+                            bars = [min(4, int(round(v * 4.0))) for v in smoothed]
+                            self._publish(False, bars, smoothed.tolist(), 0.0)
+                        else:
+                            self._publish(False, [0] * 10, [0.0] * 10, 0.0)
+                        continue
+
+                    try:
+                        data = os.read(fd, CHUNK_BYTES)
+                    except BlockingIOError:
+                        continue
+                    if not data:
                         break
+
+                    buf.extend(data)
+                    if len(buf) < CHUNK_BYTES:
+                        continue
+
+                    # Keep only the most recent chunk to guarantee zero audio lag
+                    if len(buf) > CHUNK_BYTES * 2:
+                        del buf[:-CHUNK_BYTES]
+
+                    raw = bytes(buf[:CHUNK_BYTES])
+                    del buf[:CHUNK_BYTES]
 
                     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                     rms = float(np.sqrt(np.mean(samples * samples)))
-                    now = time.monotonic()
 
                     if rms > SILENCE_RMS:
                         last_sound_ts = now
@@ -281,39 +343,38 @@ class AudioLeader:
                             seg = spec[lo:hi]
                             raw_bands[i] = float(np.sqrt(np.mean(seg * seg))) if len(seg) else 0.0
 
-                        # Perceptual log compression + treble tilt
                         levels = np.log1p(raw_bands * 1.45) * tilt
                         frame_max = float(np.max(levels))
 
-                        # Smooth auto-gain control (AGC)
                         if frame_max > agc_peak:
                             agc_peak = agc_peak * 0.65 + frame_max * 0.35
                         else:
                             agc_peak = max(0.08, agc_peak * 0.985)
 
                         norm = np.clip(levels / max(agc_peak, 0.08), 0.0, 1.0)
+                        # Spectral flux (positive onset burst) drives 3rd-dimension beat spark
+                        flux = float(np.clip(np.mean(np.maximum(0.0, norm - prev_norm)) * 2.4, 0.0, 1.0))
+                        prev_norm = norm.copy()
 
-                        # Snappy attack, smooth gravity decay
                         for i in range(10):
                             if norm[i] > smoothed[i]:
                                 smoothed[i] = smoothed[i] * 0.28 + norm[i] * 0.72
                             else:
                                 smoothed[i] = smoothed[i] * 0.60 + norm[i] * 0.40
 
-                        # Map 0..1 -> 0..4 vertical Braille dot heights
                         bars = [min(4, max(0, int(round(v * 4.15)))) for v in smoothed]
-                        # Ensure gentle visible floor during active playback
                         if rms > SILENCE_RMS and max(bars) == 0:
                             bars[4] = 1
                             bars[5] = 1
-                        self._publish(True, bars)
+                        self._publish(True, bars, smoothed.tolist(), flux)
                     else:
+                        prev_norm.fill(0.0)
                         if np.any(smoothed > 0.01):
                             smoothed *= 0.45
                             bars = [min(4, int(round(v * 4.0))) for v in smoothed]
-                            self._publish(False, bars)
+                            self._publish(False, bars, smoothed.tolist(), 0.0)
                         else:
-                            self._publish(False, [0] * 10)
+                            self._publish(False, [0] * 10, [0.0] * 10, 0.0)
             except Exception:
                 self._publish(False, [0] * 10)
             finally:
@@ -352,42 +413,65 @@ def render_grid_to_braille(grid: list[list[bool]]) -> list[str]:
     return cells
 
 
-def colorize_cells(cells: list[str], phase_shift: int, dim: bool = False) -> str:
-    """Apply smooth Aurora gradient Pango spans across the 5 Braille cells."""
+def energy_color(z: float) -> str:
+    """Map normalized 3rd-dimension depth/energy z in [0.0, 1.0] to the Aurora ramp."""
+    clamped = max(0.0, min(1.0, z))
+    idx = int(round(clamped * (len(ENERGY_RAMP) - 1)))
+    return ENERGY_RAMP[idx]
+
+
+def colorize_by_depth(cells: list[str], depths: list[float], dim: bool = False) -> str:
+    """Color each Braille cell independently by its 3rd-dimension Z depth/energy value."""
     if dim:
         return f"<span color='#52525b'>{''.join(cells)}</span>"
-    parts = []
-    n = len(AURORA)
-    for i, ch in enumerate(cells):
-        color = AURORA[(i + phase_shift) % n]
-        parts.append(f"<span color='{color}'>{ch}</span>")
-    return "".join(parts)
+    return "".join(f"<span color='{energy_color(depths[i])}'>{ch}</span>" for i, ch in enumerate(cells))
 
 
-def frame_audio_bars(bars: list[int], style: str, t: int) -> str:
-    """Render 10 frequency bar heights (0..4) into a 10x4 Braille equalizer."""
+def frame_audio_bars(bars: list[int], energies: list[float], flux: float, style: str) -> str:
+    """
+    Render true 3D Braille audio spectrum:
+      X-axis = 10 frequency bands
+      Y-axis = vertical Braille dot height (0..4)
+      Z-axis (Color) = per-cell intensity + transient beat flux (Zinc → Indigo → Cyan → Emerald → Spark)
+    """
+    if len(energies) != 10:
+        energies = [b / 4.0 for b in bars]
+
     if style == "mirror":
-        # Symmetric center-out equalizer: bass in center, highs radiating outward
-        half = [bars[0], bars[1], bars[3], bars[5], bars[7]]
-        ordered = list(reversed(half)) + half
+        half_b = [bars[0], bars[1], bars[3], bars[5], bars[7]]
+        half_e = [energies[0], energies[1], energies[3], energies[5], energies[7]]
+        ordered_b = list(reversed(half_b)) + half_b
+        ordered_e = list(reversed(half_e)) + half_e
     else:
-        ordered = bars
+        ordered_b = bars
+        ordered_e = energies
 
     grid = [[False] * 10 for _ in range(4)]
     for x in range(10):
-        h = max(0, min(4, int(ordered[x])))
+        h = max(0, min(4, int(ordered_b[x])))
         for row in range(4 - h, 4):
             grid[row][x] = True
 
     cells = render_grid_to_braille(grid)
-    # Slow Aurora drift while dancing to audio
-    return colorize_cells(cells, (t // 14) % len(AURORA))
+
+    # Compute Z-depth per cell from its two bands' energy + subtle transient beat boost
+    depths = []
+    for cell_idx in range(5):
+        e_left = float(ordered_e[cell_idx * 2])
+        e_right = float(ordered_e[cell_idx * 2 + 1])
+        cell_e = max(e_left, e_right) * 0.65 + ((e_left + e_right) * 0.5) * 0.35
+        # Transient beat sparks push already-active cells into bright mint/aurora crests
+        z = min(1.0, cell_e * 0.88 + (flux * 0.28 if cell_e > 0.35 else 0.0))
+        depths.append(z)
+
+    return colorize_by_depth(cells, depths)
 
 
 def frame_wave(t: int) -> str:
-    """Silky dual-harmonic aurora wave across the 10x4 dot grid."""
+    """3D undulating Aurora wave: crests glow Emerald/Cyan, troughs recede into deep Indigo/Zinc."""
     grid = [[False] * 10 for _ in range(4)]
-    phase = t * 0.42
+    phase = t * 0.38
+    z_cols = [0.0] * 10
     for x in range(10):
         y_float = 1.5 + 1.35 * math.sin(phase + x * 0.62)
         y = max(0, min(3, round(y_float)))
@@ -395,42 +479,72 @@ def frame_wave(t: int) -> str:
         if abs(y_float - y) > 0.25:
             y2 = max(0, min(3, y + (1 if y_float > y else -1)))
             grid[y2][x] = True
+        # Independent Z-axis depth wave (higher crest + slower counter-wave -> organic 3D roll)
+        z_wave = 0.5 + 0.5 * math.sin(phase * 0.72 - x * 0.48)
+        height_factor = (3.0 - y_float) / 3.0
+        z_cols[x] = 0.15 + 0.72 * (0.55 * z_wave + 0.45 * height_factor)
+
     cells = render_grid_to_braille(grid)
-    return colorize_cells(cells, (t // 4) % len(AURORA))
+    depths = [(z_cols[i * 2] + z_cols[i * 2 + 1]) * 0.5 for i in range(5)]
+    return colorize_by_depth(cells, depths)
 
 
 def frame_constellation(t: int) -> str:
-    """Gentle organic twinkling starfield in the 10x4 dot grid."""
+    """3D starfield: dim far stars glow Zinc/Indigo, bright foreground stars flare Cyan/Emerald."""
     grid = [[False] * 10 for _ in range(4)]
+    cell_lum = [0.0] * 5
     for r in range(4):
         for x in range(10):
-            freq = 0.23 + ((r * 7 + x * 13) % 11) * 0.035
+            freq = 0.22 + ((r * 7 + x * 13) % 11) * 0.032
             offset = r * 3.1 + x * 1.7
-            if math.sin(t * freq + offset) > 0.62:
+            val = math.sin(t * freq + offset)
+            if val > 0.56:
                 grid[r][x] = True
+                # Luminosity of this star (0..1) raises its cell's Z brightness
+                lum = (val - 0.56) / 0.44
+                ci = x // 2
+                if lum > cell_lum[ci]:
+                    cell_lum[ci] = lum
     cells = render_grid_to_braille(grid)
-    return colorize_cells(cells, (t // 6) % len(AURORA))
+    depths = [0.12 + 0.78 * lum for lum in cell_lum]
+    return colorize_by_depth(cells, depths)
 
 
 def frame_pulse(t: int) -> str:
-    """Cute breathing diamond ripple radiating from the center of the 10x4 grid."""
+    """3D center shockwave: bright Emerald/Mint wavefront fading into deep Indigo behind it."""
     grid = [[False] * 10 for _ in range(4)]
-    radius = (t % 12) * 0.55
+    radius = (t % 14) * 0.48
     cx, cy = 4.5, 1.5
+    cell_z = [0.10] * 5
     for r in range(4):
         for x in range(10):
             dist = abs(x - cx) * 0.7 + abs(r - cy) * 1.15
-            if abs(dist - radius) < 0.72 or (radius > 4.2 and dist < 0.85):
+            delta = abs(dist - radius)
+            if delta < 0.72 or (radius > 4.6 and dist < 0.85):
                 grid[r][x] = True
+                # Wavefront intensity peaks right on the expanding ring
+                ring_z = max(0.0, 1.0 - delta / 0.78) * max(0.35, 1.0 - radius / 7.5)
+                ci = x // 2
+                z_val = 0.20 + 0.76 * ring_z
+                if z_val > cell_z[ci]:
+                    cell_z[ci] = z_val
     cells = render_grid_to_braille(grid)
-    return colorize_cells(cells, (t // 3) % len(AURORA))
+    return colorize_by_depth(cells, cell_z)
 
 
 def frame_orbit(t: int) -> str:
-    """Wave-shifted Braille spinner trail across 5 cells."""
+    """3D comet-tail orbit: bright leading head fading smoothly through Cyan → Indigo → Zinc."""
     seq_len = len(ORBIT_SEQ)
     cells = [ORBIT_SEQ[(t + i * 2) % seq_len] for i in range(5)]
-    return colorize_cells(cells, (t // 5) % len(AURORA))
+    # Smooth traveling depth focus across the 5 cells
+    head = (t * 0.35) % 5.0
+    depths = []
+    for i in range(5):
+        # Circular distance from bright head
+        d = min(abs(i - head), 5.0 - abs(i - head))
+        z = max(0.12, 0.88 - d * 0.32)
+        depths.append(z)
+    return colorize_by_depth(cells, depths)
 
 
 IDLE_RENDERERS = {
@@ -463,6 +577,11 @@ def emit(text: str, mode_label: str, audio_active: bool, paused: bool) -> None:
 
 def run_daemon() -> None:
     global _reload_requested
+
+    # Tie daemon lifetime directly to parent Waybar process
+    initial_ppid = os.getppid()
+    _set_pdeathsig()
+
     audio = AudioLeader()
 
     def _shutdown(*_):
@@ -482,6 +601,10 @@ def run_daemon() -> None:
 
     try:
         while True:
+            # Exit immediately if parent Waybar died (reparented to systemd --user or PID 1)
+            if os.getppid() != initial_ppid:
+                break
+
             if _reload_requested:
                 _reload_requested = False
                 state = load_state()
@@ -494,21 +617,22 @@ def run_daemon() -> None:
             paused = state["paused"]
 
             if paused:
-                emit(colorize_cells(list("⠀⠂⠄⠂⠀"), 0, dim=True), mode_label, False, True)
-                while not _reload_requested:
+                emit(colorize_by_depth(list("⠀⠂⠄⠂⠀"), [0.0] * 5, dim=True), mode_label, False, True)
+                while not _reload_requested and os.getppid() == initial_ppid:
                     time.sleep(0.5)
                 continue
 
-            # Periodically try to claim leadership if the previous leader exited
             leader_check_counter += 1
-            if not audio.is_leader and leader_check_counter >= 20:
+            if not audio.is_leader and leader_check_counter >= 15:
                 leader_check_counter = 0
                 audio.try_become_leader()
 
             audio_frame = audio.read_frame()
             if audio_frame.get("active"):
                 bars = audio_frame.get("bars") or [0] * 10
-                emit(frame_audio_bars(bars, eq_style, t), mode_label, True, False)
+                energies = audio_frame.get("energies") or [b / 4.0 for b in bars]
+                flux = float(audio_frame.get("flux", 0.0) or 0.0)
+                emit(frame_audio_bars(bars, energies, flux, eq_style), mode_label, True, False)
                 t += 1
                 time.sleep(AUDIO_FPS_INTERVAL)
             else:
@@ -516,14 +640,14 @@ def run_daemon() -> None:
                 emit(renderer(t), mode_label, False, False)
                 t += 1
                 time.sleep(IDLE_FPS_INTERVAL)
-    except (BrokenPipeError, KeyboardInterrupt, SystemExit):
+    except (BrokenPipeError, OSError, KeyboardInterrupt, SystemExit):
         pass
     finally:
         audio.stop()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Aurora Braille Dot-Grid & Audio Visualizer for Waybar")
+    parser = argparse.ArgumentParser(description="Aurora Braille Dot-Grid & Passive PipeWire Visualizer")
     parser.add_argument("--next", action="store_true", help="Switch to the next pattern/EQ style")
     parser.add_argument("--toggle", action="store_true", help="Pause or resume visualizer & audio capture")
     args = parser.parse_args()

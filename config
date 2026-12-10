@@ -58,7 +58,7 @@
     },
 
     "custom/aurora": {
-        "exec": "~/.config/waybar/scripts/aurora-dots.py",
+        "exec": "exec ~/.config/waybar/scripts/aurora-dots.py",
         "return-type": "json",
         "on-click": "~/.config/waybar/scripts/aurora-dots.py --next",
         "on-click-right": "~/.config/waybar/scripts/aurora-dots.py --toggle",
