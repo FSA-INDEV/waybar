@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter, deque
 from pathlib import Path
 
 UID = os.getuid()
@@ -36,15 +37,29 @@ STATE_FILE = Path(f"/tmp/waybar-aurora-dots-{UID}.json")
 LOCK_FILE = Path(f"/tmp/waybar-aurora-audio-{UID}.lock")
 BARS_FILE = Path(f"/tmp/waybar-aurora-bars-{UID}.json")
 
+CELLS = 8                   # 8 Unicode Braille characters = 16x4 LED dot-matrix resolution
+BANDS = CELLS * 2           # 16 real logarithmic frequency bands (2 columns per Braille cell)
+
 IDLE_FPS_INTERVAL = 0.18    # ~5.5 FPS when silent
 AUDIO_FPS_INTERVAL = 0.065  # ~15.4 FPS when audio is playing
 
-# Native PipeWire 48 kHz mono s16le -> 3072 samples = 64ms per FFT (~15.6 FPS)
+# Native PipeWire 48 kHz mono s16le -> 3072 samples (64ms) zero-padded to 8192-pt FFT (5.86 Hz/bin)
 SAMPLE_RATE = 48000
 CHUNK_SAMPLES = 3072
 CHUNK_BYTES = CHUNK_SAMPLES * 2
-SILENCE_RMS = 0.0020
+FFT_SIZE = 8192
+RAW_NOISE_FLOOR = 0.00008   # Raw 16-bit digital floor before soft-volume compensation
+SILENCE_RMS = 0.0035        # Normalized pre-volume RMS threshold
 SILENCE_HOLD_SEC = 1.2
+VOL_POLL_INTERVAL = 0.6     # Poll PipeWire softVolumes every 0.6s ONLY during active audio
+SINK_ID_REFRESH_SEC = 3.5   # Refresh default sink ID periodically for HDMI/Headphone/BT switches
+
+# Real-time Log-HPS musical pitch detection (C2 = 65.4 Hz .. D6 = 1174.7 Hz)
+PITCH_MIN_HZ = 65.0
+PITCH_MAX_HZ = 1200.0
+PITCH_CONF_THRESHOLD = 3.2
+PITCH_HOLD_SEC = 0.65
+NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
 # 3rd-Dimension Aurora Energy / Depth Ramp (recessed Zinc → Indigo → Cyan → Emerald → luminous Peak)
 ENERGY_RAMP = (
@@ -145,6 +160,80 @@ def signal_running_daemons() -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+class SinkVolumeTracker:
+    """
+    Reads the active PipeWire sink's exact linear `softVolumes` and `mute` state.
+    Why `softVolumes` instead of `wpctl get-volume`?
+      • Hardware-mixer sinks (e.g. Headphones/ALC3204) keep softVolumes ≈ 0.94..1.0
+        and attenuate in hardware — dividing by UI volume would massively over-amplify!
+      • Software-mixer sinks (e.g. HDMI, TVs, Bluetooth) scale PCM by softVolumes
+        (cubic volume^3, e.g. 0.064 at 40%) — dividing by softVolumes restores exact
+        0 dB pre-volume studio levels regardless of playback volume!
+    Only polls while audio is actively arriving (0 subprocesses while silent).
+    """
+
+    def __init__(self) -> None:
+        self._sink_id: str = ""
+        self._last_id_ts: float = 0.0
+        self._last_vol_ts: float = 0.0
+        self.soft_gain: float = 1.0
+        self.muted: bool = False
+
+    def _refresh_sink_id(self, now: float) -> None:
+        self._last_id_ts = now
+        try:
+            out = subprocess.check_output(
+                ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.0,
+            )
+            first_line = out.splitlines()[0] if out else ""
+            # Format: "id 95, type PipeWire:Interface:Node"
+            if first_line.startswith("id "):
+                self._sink_id = first_line.split(",")[0].split()[1].strip()
+        except Exception:
+            pass
+
+    def poll(self, now: float) -> tuple[float, bool]:
+        if not self._sink_id or (now - self._last_id_ts) >= SINK_ID_REFRESH_SEC:
+            self._refresh_sink_id(now)
+
+        if self._sink_id and (now - self._last_vol_ts) >= VOL_POLL_INTERVAL:
+            self._last_vol_ts = now
+            try:
+                out = subprocess.check_output(
+                    ["pw-dump", self._sink_id],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.0,
+                )
+                nodes = json.loads(out)
+                if nodes and isinstance(nodes, list):
+                    props_list = (nodes[0].get("info") or {}).get("params", {}).get("Props") or []
+                    if props_list and isinstance(props_list[0], dict):
+                        p = props_list[0]
+                        mute = bool(p.get("mute", False))
+                        ch_vols = p.get("channelVolumes") or []
+                        if ch_vols and max(float(v) for v in ch_vols) < 1e-6:
+                            mute = True
+                        soft_vols = p.get("softVolumes") or []
+                        if soft_vols:
+                            avg_soft = sum(float(v) for v in soft_vols) / len(soft_vols)
+                            # Clamp to [0.004, 1.5] so extreme attenuation never amplifies noise
+                            self.soft_gain = max(0.004, min(1.5, avg_soft))
+                        else:
+                            self.soft_gain = 1.0
+                        self.muted = mute
+                else:
+                    # Sink ID may have changed (e.g. HDMI/Headphones hot-switch)
+                    self._sink_id = ""
+            except Exception:
+                self._sink_id = ""
+
+        return (self.soft_gain, self.muted)
+
+
 class AudioLeader:
     """
     Single-leader passive PipeWire audio analyzer.
@@ -157,7 +246,15 @@ class AudioLeader:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._proc: subprocess.Popen | None = None
-        self._latest = {"ts": 0.0, "active": False, "bars": [0] * 10, "energies": [0.0] * 10, "flux": 0.0}
+        self._latest = {
+            "ts": 0.0,
+            "active": False,
+            "bars": [0] * BANDS,
+            "energies": [0.0] * BANDS,
+            "flux": 0.0,
+            "note": "",
+            "hz": 0.0,
+        }
         self._data_lock = threading.Lock()
 
     @property
@@ -211,11 +308,12 @@ class AudioLeader:
             self._lock_fd = None
 
     def read_frame(self) -> dict:
+        empty = {"ts": 0.0, "active": False, "bars": [0] * BANDS, "energies": [0.0] * BANDS, "flux": 0.0, "note": "", "hz": 0.0}
         if self.is_leader:
             with self._data_lock:
                 frame = dict(self._latest)
             if frame.get("active") and (time.monotonic() - float(frame.get("ts", 0)) > 0.6):
-                return {"ts": 0.0, "active": False, "bars": [0] * 10, "energies": [0.0] * 10, "flux": 0.0}
+                return empty
             return frame
         try:
             data = json.loads(BARS_FILE.read_text(encoding="utf-8"))
@@ -223,11 +321,27 @@ class AudioLeader:
                 return data
         except Exception:
             pass
-        return {"ts": 0.0, "active": False, "bars": [0] * 10, "energies": [0.0] * 10, "flux": 0.0}
+        return empty
 
-    def _publish(self, active: bool, bars: list[int], energies: list[float] | None = None, flux: float = 0.0) -> None:
+    def _publish(
+        self,
+        active: bool,
+        bars: list[int],
+        energies: list[float] | None = None,
+        flux: float = 0.0,
+        note: str = "",
+        hz: float = 0.0,
+    ) -> None:
         e_list = [round(float(v), 3) for v in (energies if energies is not None else [b / 4.0 for b in bars])]
-        frame = {"ts": time.monotonic(), "active": active, "bars": bars, "energies": e_list, "flux": round(float(flux), 3)}
+        frame = {
+            "ts": time.monotonic(),
+            "active": active,
+            "bars": bars,
+            "energies": e_list,
+            "flux": round(float(flux), 3),
+            "note": note,
+            "hz": round(float(hz), 1),
+        }
         with self._data_lock:
             self._latest = frame
         try:
@@ -241,12 +355,19 @@ class AudioLeader:
         import numpy as np
 
         window = np.hanning(CHUNK_SAMPLES).astype(np.float32)
-        freqs = np.fft.rfftfreq(CHUNK_SAMPLES, 1.0 / SAMPLE_RATE)
+        freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
 
-        # 10 logarithmically spaced frequency bands from 50 Hz to 10000 Hz
-        edges = np.geomspace(50.0, 10000.0, 11)
+        # Precompute Log-HPS pitch indices (65 Hz .. 1200 Hz, 3 harmonics)
+        hps_lo = max(1, int(PITCH_MIN_HZ * FFT_SIZE / SAMPLE_RATE))
+        hps_hi = min(len(freqs) // 3, int(PITCH_MAX_HZ * FFT_SIZE / SAMPLE_RATE))
+        hps_idx = np.arange(hps_lo, hps_hi)
+        hps_idx2 = hps_idx * 2
+        hps_idx3 = hps_idx * 3
+
+        # 16 logarithmically spaced frequency bands from 45 Hz to 12000 Hz
+        edges = np.geomspace(45.0, 12000.0, BANDS + 1)
         band_slices: list[tuple[int, int]] = []
-        for i in range(10):
+        for i in range(BANDS):
             lo = int(np.searchsorted(freqs, edges[i]))
             hi = int(np.searchsorted(freqs, edges[i + 1]))
             if hi <= lo:
@@ -254,12 +375,20 @@ class AudioLeader:
             band_slices.append((lo, min(hi, len(freqs))))
 
         # Gentle high-frequency tilt compensation so vocals & hi-hats dance evenly with bass
-        tilt = np.linspace(0.85, 2.4, 10, dtype=np.float32)
+        tilt = np.linspace(0.85, 2.55, BANDS, dtype=np.float32)
 
-        smoothed = np.zeros(10, dtype=np.float32)
-        prev_norm = np.zeros(10, dtype=np.float32)
-        agc_peak = 0.08
+        smoothed = np.zeros(BANDS, dtype=np.float32)
+        prev_norm = np.zeros(BANDS, dtype=np.float32)
+        agc_peak = 0.12
         last_sound_ts = 0.0
+        vol_tracker = SinkVolumeTracker()
+        smooth_gain = 1.0
+
+        # Anti-flicker pitch history & hysteresis: stores (midi, hz) pairs
+        pitch_ring: deque[tuple[int, float]] = deque(maxlen=5)
+        stable_note = ""
+        stable_hz = 0.0
+        last_pitch_ts = 0.0
 
         pw_cmd = [
             "pw-cat",
@@ -307,7 +436,7 @@ class AudioLeader:
                             bars = [min(4, int(round(v * 4.0))) for v in smoothed]
                             self._publish(False, bars, smoothed.tolist(), 0.0)
                         else:
-                            self._publish(False, [0] * 10, [0.0] * 10, 0.0)
+                            self._publish(False, [0] * BANDS, [0.0] * BANDS, 0.0)
                         continue
 
                     try:
@@ -329,16 +458,55 @@ class AudioLeader:
                     del buf[:CHUNK_BYTES]
 
                     samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-                    rms = float(np.sqrt(np.mean(samples * samples)))
+                    raw_rms = float(np.sqrt(np.mean(samples * samples)))
+
+                    # Poll exact PipeWire linear softVolumes & mute (only while stream delivers audio)
+                    soft_gain, is_muted = vol_tracker.poll(now)
+                    smooth_gain = smooth_gain * 0.55 + soft_gain * 0.45
+
+                    if is_muted or raw_rms <= RAW_NOISE_FLOOR:
+                        rms = 0.0
+                    else:
+                        # Compensate PipeWire software volume back to true pre-volume 0 dB scale
+                        samples = np.clip(samples / max(smooth_gain, 0.004), -1.0, 1.0)
+                        rms = float(np.sqrt(np.mean(samples * samples)))
 
                     if rms > SILENCE_RMS:
                         last_sound_ts = now
 
-                    active = (now - last_sound_ts) < SILENCE_HOLD_SEC
+                    active = (not is_muted) and ((now - last_sound_ts) < SILENCE_HOLD_SEC)
 
                     if active:
-                        spec = np.abs(np.fft.rfft(samples * window))
-                        raw_bands = np.empty(10, dtype=np.float32)
+                        spec = np.abs(np.fft.rfft(samples * window, n=FFT_SIZE))
+
+                        # ── Real-time Musical Pitch (Log-HPS + Parabolic Interpolation) ──
+                        log_spec = np.log(spec + 1e-9)
+                        hps = log_spec[hps_idx] + 0.7 * log_spec[hps_idx2] + 0.45 * log_spec[hps_idx3]
+                        best_rel = int(np.argmax(hps))
+                        conf = float(hps[best_rel]) - float(np.median(hps))
+                        if conf >= PITCH_CONF_THRESHOLD:
+                            delta = 0.0
+                            if 0 < best_rel < len(hps) - 1:
+                                y0, y1, y2 = float(hps[best_rel - 1]), float(hps[best_rel]), float(hps[best_rel + 1])
+                                denom = y0 - 2.0 * y1 + y2
+                                if abs(denom) > 1e-9:
+                                    delta = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom))
+                            f0 = (hps_lo + best_rel + delta) * SAMPLE_RATE / FFT_SIZE
+                            if PITCH_MIN_HZ <= f0 <= PITCH_MAX_HZ:
+                                midi = int(round(69 + 12.0 * math.log2(f0 / 440.0)))
+                                pitch_ring.append((midi, f0))
+                                top_midi, top_cnt = Counter(m for m, _ in pitch_ring).most_common(1)[0]
+                                if top_cnt >= 2 or not stable_note:
+                                    stable_note = f"{NOTE_NAMES[top_midi % 12]}{(top_midi // 12) - 1}"
+                                    matching_hz = [h for m, h in pitch_ring if m == top_midi]
+                                    stable_hz = sum(matching_hz) / len(matching_hz)
+                                last_pitch_ts = now
+                        elif (now - last_pitch_ts) > PITCH_HOLD_SEC:
+                            stable_note = ""
+                            stable_hz = 0.0
+                            pitch_ring.clear()
+
+                        raw_bands = np.empty(BANDS, dtype=np.float32)
                         for i, (lo, hi) in enumerate(band_slices):
                             seg = spec[lo:hi]
                             raw_bands[i] = float(np.sqrt(np.mean(seg * seg))) if len(seg) else 0.0
@@ -346,17 +514,18 @@ class AudioLeader:
                         levels = np.log1p(raw_bands * 1.45) * tilt
                         frame_max = float(np.max(levels))
 
+                        # Gentle song-level AGC (volume changes are already compensated via softVolumes)
                         if frame_max > agc_peak:
-                            agc_peak = agc_peak * 0.65 + frame_max * 0.35
+                            agc_peak = agc_peak * 0.70 + frame_max * 0.30
                         else:
-                            agc_peak = max(0.08, agc_peak * 0.985)
+                            agc_peak = max(0.12, agc_peak * 0.992)
 
-                        norm = np.clip(levels / max(agc_peak, 0.08), 0.0, 1.0)
+                        norm = np.clip(levels / max(agc_peak, 0.12), 0.0, 1.0)
                         # Spectral flux (positive onset burst) drives 3rd-dimension beat spark
                         flux = float(np.clip(np.mean(np.maximum(0.0, norm - prev_norm)) * 2.4, 0.0, 1.0))
                         prev_norm = norm.copy()
 
-                        for i in range(10):
+                        for i in range(BANDS):
                             if norm[i] > smoothed[i]:
                                 smoothed[i] = smoothed[i] * 0.28 + norm[i] * 0.72
                             else:
@@ -364,19 +533,22 @@ class AudioLeader:
 
                         bars = [min(4, max(0, int(round(v * 4.15)))) for v in smoothed]
                         if rms > SILENCE_RMS and max(bars) == 0:
-                            bars[4] = 1
-                            bars[5] = 1
-                        self._publish(True, bars, smoothed.tolist(), flux)
+                            bars[BANDS // 2 - 1] = 1
+                            bars[BANDS // 2] = 1
+                        self._publish(True, bars, smoothed.tolist(), flux, stable_note, stable_hz)
                     else:
                         prev_norm.fill(0.0)
+                        pitch_ring.clear()
+                        stable_note = ""
+                        stable_hz = 0.0
                         if np.any(smoothed > 0.01):
                             smoothed *= 0.45
                             bars = [min(4, int(round(v * 4.0))) for v in smoothed]
-                            self._publish(False, bars, smoothed.tolist(), 0.0)
+                            self._publish(False, bars, smoothed.tolist(), 0.0, "", 0.0)
                         else:
-                            self._publish(False, [0] * 10, [0.0] * 10, 0.0)
+                            self._publish(False, [0] * BANDS, [0.0] * BANDS, 0.0, "", 0.0)
             except Exception:
-                self._publish(False, [0] * 10)
+                self._publish(False, [0] * BANDS, [0.0] * BANDS, 0.0)
             finally:
                 if self._proc is not None:
                     try:
@@ -399,9 +571,9 @@ class AudioLeader:
 
 
 def render_grid_to_braille(grid: list[list[bool]]) -> list[str]:
-    """Convert a 4-row x 10-col boolean dot matrix into 5 Braille characters."""
+    """Convert a 4-row x BANDS-col boolean dot matrix into CELLS Braille characters."""
     cells = []
-    for cell_idx in range(5):
+    for cell_idx in range(CELLS):
         mask = 0
         base_x = cell_idx * 2
         for r in range(4):
@@ -429,38 +601,40 @@ def colorize_by_depth(cells: list[str], depths: list[float], dim: bool = False) 
 
 def frame_audio_bars(bars: list[int], energies: list[float], flux: float, style: str) -> str:
     """
-    Render true 3D Braille audio spectrum:
-      X-axis = 10 frequency bands
+    Render true 3D Braille audio spectrum (16 bands across 8 Braille cells):
+      X-axis = 16 frequency bands
       Y-axis = vertical Braille dot height (0..4)
       Z-axis (Color) = per-cell intensity + transient beat flux (Zinc → Indigo → Cyan → Emerald → Spark)
     """
-    if len(energies) != 10:
+    if len(bars) != BANDS:
+        bars = (list(bars) + [0] * BANDS)[:BANDS]
+    if len(energies) != BANDS:
         energies = [b / 4.0 for b in bars]
 
     if style == "mirror":
-        half_b = [bars[0], bars[1], bars[3], bars[5], bars[7]]
-        half_e = [energies[0], energies[1], energies[3], energies[5], energies[7]]
+        # Symmetric center-out equalizer: bass in center, highs radiating outward
+        sample_idx = [0, 1, 2, 4, 6, 8, 11, 14]
+        half_b = [bars[i] for i in sample_idx]
+        half_e = [energies[i] for i in sample_idx]
         ordered_b = list(reversed(half_b)) + half_b
         ordered_e = list(reversed(half_e)) + half_e
     else:
         ordered_b = bars
         ordered_e = energies
 
-    grid = [[False] * 10 for _ in range(4)]
-    for x in range(10):
+    grid = [[False] * BANDS for _ in range(4)]
+    for x in range(BANDS):
         h = max(0, min(4, int(ordered_b[x])))
         for row in range(4 - h, 4):
             grid[row][x] = True
 
     cells = render_grid_to_braille(grid)
 
-    # Compute Z-depth per cell from its two bands' energy + subtle transient beat boost
     depths = []
-    for cell_idx in range(5):
+    for cell_idx in range(CELLS):
         e_left = float(ordered_e[cell_idx * 2])
         e_right = float(ordered_e[cell_idx * 2 + 1])
         cell_e = max(e_left, e_right) * 0.65 + ((e_left + e_right) * 0.5) * 0.35
-        # Transient beat sparks push already-active cells into bright mint/aurora crests
         z = min(1.0, cell_e * 0.88 + (flux * 0.28 if cell_e > 0.35 else 0.0))
         depths.append(z)
 
@@ -468,40 +642,38 @@ def frame_audio_bars(bars: list[int], energies: list[float], flux: float, style:
 
 
 def frame_wave(t: int) -> str:
-    """3D undulating Aurora wave: crests glow Emerald/Cyan, troughs recede into deep Indigo/Zinc."""
-    grid = [[False] * 10 for _ in range(4)]
+    """3D undulating Aurora wave across 16x4: crests glow Emerald/Cyan, troughs recede into Indigo/Zinc."""
+    grid = [[False] * BANDS for _ in range(4)]
     phase = t * 0.38
-    z_cols = [0.0] * 10
-    for x in range(10):
-        y_float = 1.5 + 1.35 * math.sin(phase + x * 0.62)
+    z_cols = [0.0] * BANDS
+    for x in range(BANDS):
+        y_float = 1.5 + 1.35 * math.sin(phase + x * 0.46)
         y = max(0, min(3, round(y_float)))
         grid[y][x] = True
         if abs(y_float - y) > 0.25:
             y2 = max(0, min(3, y + (1 if y_float > y else -1)))
             grid[y2][x] = True
-        # Independent Z-axis depth wave (higher crest + slower counter-wave -> organic 3D roll)
-        z_wave = 0.5 + 0.5 * math.sin(phase * 0.72 - x * 0.48)
+        z_wave = 0.5 + 0.5 * math.sin(phase * 0.72 - x * 0.36)
         height_factor = (3.0 - y_float) / 3.0
         z_cols[x] = 0.15 + 0.72 * (0.55 * z_wave + 0.45 * height_factor)
 
     cells = render_grid_to_braille(grid)
-    depths = [(z_cols[i * 2] + z_cols[i * 2 + 1]) * 0.5 for i in range(5)]
+    depths = [(z_cols[i * 2] + z_cols[i * 2 + 1]) * 0.5 for i in range(CELLS)]
     return colorize_by_depth(cells, depths)
 
 
 def frame_constellation(t: int) -> str:
-    """3D starfield: dim far stars glow Zinc/Indigo, bright foreground stars flare Cyan/Emerald."""
-    grid = [[False] * 10 for _ in range(4)]
-    cell_lum = [0.0] * 5
+    """3D starfield across 16x4: dim far stars glow Zinc/Indigo, bright foreground stars flare Cyan/Emerald."""
+    grid = [[False] * BANDS for _ in range(4)]
+    cell_lum = [0.0] * CELLS
     for r in range(4):
-        for x in range(10):
+        for x in range(BANDS):
             freq = 0.22 + ((r * 7 + x * 13) % 11) * 0.032
             offset = r * 3.1 + x * 1.7
             val = math.sin(t * freq + offset)
-            if val > 0.56:
+            if val > 0.58:
                 grid[r][x] = True
-                # Luminosity of this star (0..1) raises its cell's Z brightness
-                lum = (val - 0.56) / 0.44
+                lum = (val - 0.58) / 0.42
                 ci = x // 2
                 if lum > cell_lum[ci]:
                     cell_lum[ci] = lum
@@ -511,19 +683,18 @@ def frame_constellation(t: int) -> str:
 
 
 def frame_pulse(t: int) -> str:
-    """3D center shockwave: bright Emerald/Mint wavefront fading into deep Indigo behind it."""
-    grid = [[False] * 10 for _ in range(4)]
-    radius = (t % 14) * 0.48
-    cx, cy = 4.5, 1.5
-    cell_z = [0.10] * 5
+    """3D center shockwave across 16x4: bright Emerald/Mint wavefront fading into deep Indigo behind it."""
+    grid = [[False] * BANDS for _ in range(4)]
+    radius = (t % 16) * 0.46
+    cx, cy = (BANDS - 1) / 2.0, 1.5
+    cell_z = [0.10] * CELLS
     for r in range(4):
-        for x in range(10):
-            dist = abs(x - cx) * 0.7 + abs(r - cy) * 1.15
+        for x in range(BANDS):
+            dist = abs(x - cx) * 0.65 + abs(r - cy) * 1.15
             delta = abs(dist - radius)
-            if delta < 0.72 or (radius > 4.6 and dist < 0.85):
+            if delta < 0.72 or (radius > 5.8 and dist < 0.85):
                 grid[r][x] = True
-                # Wavefront intensity peaks right on the expanding ring
-                ring_z = max(0.0, 1.0 - delta / 0.78) * max(0.35, 1.0 - radius / 7.5)
+                ring_z = max(0.0, 1.0 - delta / 0.78) * max(0.35, 1.0 - radius / 9.0)
                 ci = x // 2
                 z_val = 0.20 + 0.76 * ring_z
                 if z_val > cell_z[ci]:
@@ -533,16 +704,14 @@ def frame_pulse(t: int) -> str:
 
 
 def frame_orbit(t: int) -> str:
-    """3D comet-tail orbit: bright leading head fading smoothly through Cyan → Indigo → Zinc."""
+    """3D comet-tail orbit across 8 Braille cells: bright leading head fading through Cyan → Indigo → Zinc."""
     seq_len = len(ORBIT_SEQ)
-    cells = [ORBIT_SEQ[(t + i * 2) % seq_len] for i in range(5)]
-    # Smooth traveling depth focus across the 5 cells
-    head = (t * 0.35) % 5.0
+    cells = [ORBIT_SEQ[(t + i * 2) % seq_len] for i in range(CELLS)]
+    head = (t * 0.45) % float(CELLS)
     depths = []
-    for i in range(5):
-        # Circular distance from bright head
-        d = min(abs(i - head), 5.0 - abs(i - head))
-        z = max(0.12, 0.88 - d * 0.32)
+    for i in range(CELLS):
+        d = min(abs(i - head), float(CELLS) - abs(i - head))
+        z = max(0.12, 0.88 - d * 0.24)
         depths.append(z)
     return colorize_by_depth(cells, depths)
 
@@ -556,12 +725,32 @@ IDLE_RENDERERS = {
 }
 
 
-def emit(text: str, mode_label: str, audio_active: bool, paused: bool) -> None:
+def format_pitch_badge(note: str, hz: float) -> str:
+    """
+    Discreet fixed-width 3-char musical pitch badge (e.g. 'A4 ', 'C#3') so Waybar never jitters.
+    Subtly tinted by octave register: deep bass Indigo -> mid Cyan/Emerald -> high Violet.
+    """
+    if not note:
+        return " <span color='#52525b' size='small'>·  </span>"
+    if hz < 180.0:
+        color = "#818cf8"  # deep bass: indigo-400
+    elif hz < 360.0:
+        color = "#22d3ee"  # low-mid: cyan-400
+    elif hz < 660.0:
+        color = "#34d399"  # mid/vocal: emerald-400
+    else:
+        color = "#c4b5fd"  # high/treble: violet-300
+    padded = f"{note:<3}"
+    return f" <span color='{color}' size='small' weight='600'>{padded}</span>"
+
+
+def emit(text: str, mode_label: str, audio_active: bool, paused: bool, note: str = "", hz: float = 0.0) -> None:
     if paused:
         status = "Paused"
         css_class = "paused"
     elif audio_active:
-        status = f"Live Audio · {mode_label}"
+        pitch_str = f" · {note} ({hz:.0f} Hz)" if note else ""
+        status = f"Live Audio · {mode_label}{pitch_str}"
         css_class = "audio"
     else:
         status = f"Idle · {mode_label}"
@@ -617,7 +806,7 @@ def run_daemon() -> None:
             paused = state["paused"]
 
             if paused:
-                emit(colorize_by_depth(list("⠀⠂⠄⠂⠀"), [0.0] * 5, dim=True), mode_label, False, True)
+                emit(colorize_by_depth(list("⠀⠂⠄⠂⠄⠂⠄⠀"), [0.0] * CELLS, dim=True), mode_label, False, True)
                 while not _reload_requested and os.getppid() == initial_ppid:
                     time.sleep(0.5)
                 continue
@@ -629,10 +818,13 @@ def run_daemon() -> None:
 
             audio_frame = audio.read_frame()
             if audio_frame.get("active"):
-                bars = audio_frame.get("bars") or [0] * 10
+                bars = audio_frame.get("bars") or [0] * BANDS
                 energies = audio_frame.get("energies") or [b / 4.0 for b in bars]
                 flux = float(audio_frame.get("flux", 0.0) or 0.0)
-                emit(frame_audio_bars(bars, energies, flux, eq_style), mode_label, True, False)
+                note = str(audio_frame.get("note") or "")
+                hz = float(audio_frame.get("hz", 0.0) or 0.0)
+                viz = frame_audio_bars(bars, energies, flux, eq_style) + format_pitch_badge(note, hz)
+                emit(viz, mode_label, True, False, note=note, hz=hz)
                 t += 1
                 time.sleep(AUDIO_FPS_INTERVAL)
             else:

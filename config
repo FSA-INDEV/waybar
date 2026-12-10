@@ -8,8 +8,8 @@
     "spacing": 6,
 
     "modules-left": [
-        "hyprland/workspaces",
-        "custom/aurora"
+        "custom/aurora",
+        "hyprland/workspaces"
     ],
     "modules-center": [
         "clock"

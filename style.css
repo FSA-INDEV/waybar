@@ -144,15 +144,15 @@ tooltip label {
     border: 1px solid rgba(248, 113, 113, 0.35);
 }
 
-/* ── Aurora Braille Dot-Grid Animation ──────────────────────────── */
+/* ── Aurora Braille Dot-Grid & Visualizer (Leftmost Badge) ──────── */
 #custom-aurora {
     font-family: "JetBrainsMono Nerd Font", monospace;
     font-size: 13px;
     letter-spacing: 1px;
-    padding: 0 9px 0 11px;
-    margin: 5px 0 5px 4px;
-    border-left: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 0 7px 7px 0;
+    padding: 0 11px 0 9px;
+    margin: 5px 4px 5px 0;
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 7px 0 0 7px;
 }
 
 #custom-aurora:hover {
